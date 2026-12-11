@@ -1,0 +1,168 @@
+name: Publish Extension Package
+
+on:
+  repository_dispatch:
+    types: [publish-extension]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-${{ github.event.client_payload.ext_id || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  validate-and-prepare:
+    name: Validate & Extract Package
+    runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.process.outputs.outcome }}
+      release_tag: ${{ steps.process.outputs.release_tag }}
+      asset_name: ${{ steps.process.outputs.asset_name }}
+      icon_hash: ${{ steps.process.outputs.icon_hash }}
+      has_icon: ${{ steps.process.outputs.has_icon }}
+    steps:
+      - name: Mask sensitive dispatch inputs
+        run: |
+          echo "::add-mask::${{ github.event.client_payload.incoming_download_url }}"
+          echo "::add-mask::${{ github.event.client_payload.nonce }}"
+
+      - name: Checkout registry repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node 24 LTS
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: '24'
+
+      - name: Install worker dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Download, validate, scan, and extract package
+        id: process
+        env:
+          UPLOAD_ID: ${{ github.event.client_payload.upload_id }}
+          EXT_ID: ${{ github.event.client_payload.ext_id }}
+          PUBLISHER: ${{ github.event.client_payload.publisher }}
+          VERSION: ${{ github.event.client_payload.version }}
+          INCOMING_URL: ${{ github.event.client_payload.incoming_download_url }}
+          CATEGORY_OVERRIDE: ${{ github.event.client_payload.category_override }}
+          CHANGELOG_OVERRIDE: ${{ github.event.client_payload.changelog_override }}
+          REGISTRY_REPO: ${{ github.repository }}
+        run: node scripts/process-package.mjs
+
+      - name: Upload prepared artifacts between jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-${{ github.event.client_payload.upload_id }}
+          path: |
+            work/result.json
+            work/package.msxt
+            work/icons/
+          retention-days: 1
+
+  commit-icons-and-release:
+    name: Commit Deduplicated Icons & Publish Immutable Release
+    needs: validate-and-prepare
+    runs-on: ubuntu-latest
+    # Serial concurrency group prevents non-fast-forward git races on icon commits
+    concurrency:
+      group: registry-icons-main
+      cancel-in-progress: false
+    steps:
+      - name: Mask sensitive dispatch inputs
+        run: |
+          echo "::add-mask::${{ github.event.client_payload.nonce }}"
+
+      - name: Checkout registry repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Setup Node 24 LTS
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: '24'
+
+      - name: Download prepared artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-${{ github.event.client_payload.upload_id }}
+          path: work
+
+      - name: Deduplicate & commit WebP icons (org bot identity, rebase retry)
+        id: icons
+        if: needs.validate-and-prepare.outputs.outcome == 'published' && needs.validate-and-prepare.outputs.has_icon == 'true'
+        env:
+          ICON_HASH: ${{ needs.validate-and-prepare.outputs.icon_hash }}
+          EXT_ID: ${{ github.event.client_payload.ext_id }}
+          VERSION: ${{ github.event.client_payload.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p icons/by-hash
+          DEST_128="icons/by-hash/${ICON_HASH}-128.webp"
+          DEST_512="icons/by-hash/${ICON_HASH}-512.webp"
+
+          if [ -f "$DEST_128" ] && [ -f "$DEST_512" ]; then
+            COMMIT_SHA=$(git log -n 1 --format="%H" -- "$DEST_128" || git rev-parse HEAD)
+            echo "icon_commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "Icon content hash already present; skipping duplicate commit."
+            exit 0
+          fi
+
+          cp work/icons/icon-128.webp "$DEST_128"
+          cp work/icons/icon-512.webp "$DEST_512"
+
+          git config user.name "Mono Studio Bot"
+          git config user.email "bot@monostudio.in"
+          git add "$DEST_128" "$DEST_512"
+          git commit -m "chore(icons): add ${ICON_HASH} for ${EXT_ID}@${VERSION}"
+
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              COMMIT_SHA=$(git rev-parse HEAD)
+              echo "icon_commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git fetch origin main
+            git rebase origin/main
+          done
+          echo "Failed to push icon commit after 3 rebase retries."
+          exit 1
+
+      - name: Create immutable GitHub Release & upload .msxt asset
+        id: release
+        if: needs.validate-and-prepare.outputs.outcome == 'published'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate-and-prepare.outputs.release_tag }}
+          ASSET_NAME: ${{ needs.validate-and-prepare.outputs.asset_name }}
+          EXT_ID: ${{ github.event.client_payload.ext_id }}
+          VERSION: ${{ github.event.client_payload.version }}
+        run: |
+          set -euo pipefail
+          cp work/package.msxt "work/${ASSET_NAME}"
+
+          # Idempotent check: if release tag already exists from an earlier attempt, reuse it without overwriting
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" "work/${ASSET_NAME}" \
+              --title "${EXT_ID} v${VERSION}" \
+              --notes "Immutable Mono Studio extension release for \`${EXT_ID}@${VERSION}\`."
+          fi
+
+          ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${ASSET_NAME}"
+          echo "file_url=${ASSET_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Send signed HMAC callback to Vercel Gateway
+        if: always()
+        env:
+          CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
+          WEBHOOK_HMAC_SECRET: ${{ secrets.WEBHOOK_HMAC_SECRET }}
+          UPLOAD_ID: ${{ github.event.client_payload.upload_id }}
+          NONCE: ${{ github.event.client_payload.nonce }}
+          FILE_URL: ${{ steps.release.outputs.file_url }}
+          ICON_COMMIT_SHA: ${{ steps.icons.outputs.icon_commit_sha }}
+          ICON_HASH: ${{ needs.validate-and-prepare.outputs.icon_hash }}
+          REGISTRY_REPO: ${{ github.repository }}
+        run: node scripts/send-callback.mjs

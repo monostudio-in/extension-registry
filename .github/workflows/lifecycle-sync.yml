@@ -1,0 +1,93 @@
+name: Lifecycle Sync & Reconcile
+
+on:
+  repository_dispatch:
+    types: [yank-extension, unyank-extension, delete-extension, reconcile-registry]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lifecycle-${{ github.event.action }}-${{ github.event.client_payload.ext_id || 'global' }}
+  cancel-in-progress: false
+
+jobs:
+  lifecycle:
+    name: Mirror Supabase Lifecycle State
+    runs-on: ubuntu-latest
+    steps:
+      - name: Handle yank-extension
+        if: github.event.action == 'yank-extension'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.client_payload.release_tag }}
+          REASON: ${{ github.event.client_payload.reason }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --prerelease \
+              --notes "⚠️ **YANKED**: ${REASON}"
+          fi
+
+      - name: Handle unyank-extension
+        if: github.event.action == 'unyank-extension'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.client_payload.release_tag }}
+          EXT_ID: ${{ github.event.client_payload.ext_id }}
+          VERSION: ${{ github.event.client_payload.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --prerelease=false \
+              --notes "Immutable Mono Studio extension release for \`${EXT_ID}@${VERSION}\`."
+          fi
+
+      - name: Handle delete-extension
+        if: github.event.action == 'delete-extension'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAGS_JSON: ${{ toJson(github.event.client_payload.release_tags) }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const tags = JSON.parse(process.env.TAGS_JSON || "[]");
+            for (const tag of tags) {
+              if (typeof tag !== "string" || !/^[a-z0-9.-]+@[a-z0-9.-]+$/i.test(tag)) continue;
+              try {
+                execFileSync("gh", ["release", "delete", tag, "--yes", "--cleanup-tag"], { stdio: "inherit" });
+              } catch (e) {
+                console.log("Skipped missing release tag:", tag);
+              }
+            }
+          '
+
+      - name: Handle reconcile-registry
+        if: github.event.action == 'reconcile-registry'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_JSON: ${{ toJson(github.event.client_payload.expected_tags) }}
+        run: |
+          set -euo pipefail
+          gh release list --limit 1000 --json tagName,isPrerelease > /tmp/gh-releases.json
+          node -e '
+            const fs = require("node:fs");
+            const expected = JSON.parse(process.env.EXPECTED_JSON || "[]");
+            const actual = JSON.parse(fs.readFileSync("/tmp/gh-releases.json", "utf8"));
+            const actualMap = new Map(actual.map(r => [r.tagName, r]));
+            const expectedSet = new Set(expected.map(e => e.release_tag).filter(Boolean));
+
+            const missingInGh = expected.filter(e => e.release_tag && !actualMap.has(e.release_tag));
+            const orphanInGh = actual.filter(r => !expectedSet.has(r.tagName));
+
+            console.log(`Reconcile summary: DB=${expected.length}, GitHub=${actual.length}, MissingInGH=${missingInGh.length}, OrphanInGH=${orphanInGh.length}`);
+            if (missingInGh.length > 0) {
+              console.log("::warning::Missing GitHub releases:", missingInGh.map(x => x.release_tag).join(", "));
+            }
+            if (orphanInGh.length > 0) {
+              console.log("::warning::Orphan GitHub releases:", orphanInGh.map(x => x.tagName).join(", "));
+            }
+          '
