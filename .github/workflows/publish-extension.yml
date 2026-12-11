@@ -28,10 +28,10 @@ jobs:
           echo "::add-mask::${{ github.event.client_payload.nonce }}"
 
       - name: Checkout registry repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@v4
 
       - name: Setup Node 24 LTS
-        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
 
@@ -52,7 +52,7 @@ jobs:
         run: node scripts/process-package.mjs
 
       - name: Upload prepared artifacts between jobs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v4
         with:
           name: build-${{ github.event.client_payload.upload_id }}
           path: |
@@ -64,6 +64,7 @@ jobs:
   commit-icons-and-release:
     name: Commit Deduplicated Icons & Publish Immutable Release
     needs: validate-and-prepare
+    if: always()
     runs-on: ubuntu-latest
     # Serial concurrency group prevents non-fast-forward git races on icon commits
     concurrency:
@@ -75,25 +76,26 @@ jobs:
           echo "::add-mask::${{ github.event.client_payload.nonce }}"
 
       - name: Checkout registry repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
       - name: Setup Node 24 LTS
-        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
 
       - name: Download prepared artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.validate-and-prepare.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           name: build-${{ github.event.client_payload.upload_id }}
           path: work
 
       - name: Deduplicate & commit WebP icons (org bot identity, rebase retry)
         id: icons
-        if: needs.validate-and-prepare.outputs.outcome == 'published' && needs.validate-and-prepare.outputs.has_icon == 'true'
+        if: needs.validate-and-prepare.result == 'success' && needs.validate-and-prepare.outputs.outcome == 'published' && needs.validate-and-prepare.outputs.has_icon == 'true'
         env:
           ICON_HASH: ${{ needs.validate-and-prepare.outputs.icon_hash }}
           EXT_ID: ${{ github.event.client_payload.ext_id }}
@@ -133,7 +135,7 @@ jobs:
 
       - name: Create immutable GitHub Release & upload .msxt asset
         id: release
-        if: needs.validate-and-prepare.outputs.outcome == 'published'
+        if: needs.validate-and-prepare.result == 'success' && needs.validate-and-prepare.outputs.outcome == 'published'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.validate-and-prepare.outputs.release_tag }}
@@ -157,7 +159,7 @@ jobs:
       - name: Send signed HMAC callback to Vercel Gateway
         if: always()
         env:
-          CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
+          CALLBACK_URL: ${{ secrets.CALLBACK_URL || github.event.client_payload.callback_url }}
           WEBHOOK_HMAC_SECRET: ${{ secrets.WEBHOOK_HMAC_SECRET }}
           UPLOAD_ID: ${{ github.event.client_payload.upload_id }}
           NONCE: ${{ github.event.client_payload.nonce }}
