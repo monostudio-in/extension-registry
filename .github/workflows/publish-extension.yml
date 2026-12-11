@@ -36,7 +36,12 @@ jobs:
           node-version: '24'
 
       - name: Install worker dependencies
-        run: npm ci --no-audit --no-fund
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Download, validate, scan, and extract package
         id: process
