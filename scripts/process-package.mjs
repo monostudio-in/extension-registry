@@ -233,13 +233,18 @@ async function main() {
     return reject(`manifest.id (${manifestIdClean}) does not match target extension ID (${EXT_ID}).`);
   }
 
-  // 4. Extract all manifest.nls*.json(c) & l10n bundles
+  // 4. Extract all root-level manifest.nls*.json(c) & package.nls*.json(c) bundles
   const manifestNls = {};
+  const nlsPriority = {};
   for (const [rawPath, entry] of entries) {
     if (entry.dir) continue;
     const norm = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
     const rel = stripPrefix && norm.startsWith(stripPrefix) ? norm.slice(stripPrefix.length) : norm;
-    const base = rel.split('/').pop() || rel;
+    const cleanRel = rel.replace(/^\.\//, '').replace(/^\/+/, '');
+    if (/(?:^|\/)(?:node_modules|tests?|__tests__|fixtures)\//i.test(cleanRel)) continue;
+
+    const isRootFile = !cleanRel.includes('/');
+    const base = cleanRel.split('/').pop() || cleanRel;
     const lower = base.toLowerCase();
 
     let localeKey = null;
@@ -247,14 +252,19 @@ async function main() {
       localeKey = 'default';
     } else {
       const m = /^(?:manifest|package)\.nls\.([^/]+)\.jsonc?$/i.exec(lower);
-      if (m) localeKey = m[1].toLowerCase();
+      if (m) localeKey = m[1].toLowerCase().replace(/_/g, '-');
     }
     if (!localeKey) continue;
+
+    const isManifestNls = lower.startsWith('manifest.nls');
+    const score = (isRootFile ? 10 : 1) + (isManifestNls ? 2 : 0);
+    if ((nlsPriority[localeKey] || 0) >= score) continue;
 
     try {
       const dict = toDict(parseJsonc(await entry.async('string')));
       if (Object.keys(dict).length > 0) {
         manifestNls[localeKey] = dict;
+        nlsPriority[localeKey] = score;
       }
     } catch {
       /* ignore malformed locale file */
